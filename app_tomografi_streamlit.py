@@ -1,376 +1,420 @@
-# -*- coding: utf-8 -*-
-"""Simulator Tomografi Translasi–Rotasi 2D (Streamlit)."""
-import math
-from io import BytesIO, StringIO
+"""
+Simulasi Rekonstruksi CT (Back Projection & Filtered Back Projection) — Streamlit
+Jalankan:  streamlit run app.py
+"""
+import io
 
-import matplotlib.pyplot as plt
 import numpy as np
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
 import streamlit as st
-from PIL import Image
-from skimage.transform import iradon, iradon_sart, radon, resize
 
-st.set_page_config(page_title="Simulator Tomografi Translasi–Rotasi 2D", layout="wide")
-st.title("Simulator Tomografi Translasi–Rotasi 2D")
-st.caption("Simulator pendidikan 2D dengan berkas paralel dan hukum atenuasi Beer–Lambert.")
+from scipy.ndimage import map_coordinates
+from scipy.fft import fft, ifft, fftfreq
+from skimage.transform import radon, iradon, rotate
 
-def make_object(n, shapes, background_mu=0.0):
-    """Membuat matriks koefisien atenuasi mu[y, x] dari bentuk geometris."""
-    coords = np.linspace(-1.0, 1.0, n)
-    xx, yy = np.meshgrid(coords, coords)
-    obj = np.full((n, n), float(background_mu), dtype=float)
+st.set_page_config(page_title="Simulasi Rekonstruksi CT", layout="wide")
 
-    for shape in shapes:
-        dx = xx - float(shape["cx"])
-        dy = yy - float(shape["cy"])
-        w = max(float(shape["width"]), 1e-6)
-        h = max(float(shape["height"]), 1e-6)
-        kind = shape["kind"]
-
-        if kind == "Lingkaran":
-            inside = dx**2 + dy**2 <= (w / 2.0) ** 2
-        elif kind == "Elips":
-            inside = (dx / (w / 2.0))**2 + (dy / (h / 2.0))**2 <= 1.0
-        else:  # Persegi panjang
-            inside = (np.abs(dx) <= w / 2.0) & (np.abs(dy) <= h / 2.0)
-
-        # Bentuk yang ditambahkan belakangan menimpa nilai bentuk sebelumnya.
-        obj[inside] = float(shape["mu"])
-    return obj
-
-def simulate_tomography(
-    object_mu,
-    beam_angle_initial=0.0,
-    translation_relative_angle=90.0,
-    rotation_start=0,
-    rotation_end=180,
-    rotation_step=2,
-    n_translations=128,
-    intensity_0=20000,
-    add_noise=False,
-    noise_seed=42,
-    reconstruction_method="FBP",
-    sart_iterations=3,
-):
-    """Menghitung proyeksi, intensitas Beer-Lambert, sinogram, dan rekonstruksi."""
-    n = object_mu.shape[0]
-    if object_mu.shape != (n, n):
-        raise ValueError("Objek harus berupa matriks persegi (N x N).")
-    if rotation_end <= rotation_start:
-        raise ValueError("Sudut rotasi akhir harus lebih besar daripada sudut awal.")
-
-    rotation_offsets = np.arange(rotation_start, rotation_end, rotation_step, dtype=float)
-    if rotation_offsets.size < 2:
-        raise ValueError("Rentang rotasi menghasilkan kurang dari dua sudut. Perbesar rentang atau kecilkan langkah rotasi.")
-
-    beam_angles = float(beam_angle_initial) + rotation_offsets
-    # Konvensi radon: theta menunjukkan normal terhadap lintasan sinar.
-    theta_radon = beam_angles - 90.0
-
-    projection_integrals_all = radon(
-        object_mu, theta=theta_radon, circle=False, preserve_range=True
-    )
-    n_detector_full = projection_integrals_all.shape[0]
-    dx = 2.0 / (n - 1)
-    n_translations = int(np.clip(n_translations, 2, n_detector_full))
-    center_detector = n_detector_full // 2
-    max_offset = min(center_detector, n_detector_full - 1 - center_detector) * dx
-    translation_positions = np.linspace(-max_offset, max_offset, n_translations)
-
-    relative_rad = math.radians(float(translation_relative_angle))
-    projection_offsets = -translation_positions * math.sin(relative_rad)
-    detector_coordinates = center_detector + projection_offsets / dx
-    detector_grid = np.arange(n_detector_full, dtype=float)
-
-    sampled_integrals = np.empty((n_translations, len(beam_angles)), dtype=float)
-    for j in range(len(beam_angles)):
-        sampled_integrals[:, j] = np.interp(
-            detector_coordinates, detector_grid, projection_integrals_all[:, j]
-        )
-
-    intensity_expected = float(intensity_0) * np.exp(
-        -np.clip(sampled_integrals * dx, 0.0, 80.0)
-    )
-    if add_noise:
-        rng = np.random.default_rng(int(noise_seed))
-        intensity_measured = rng.poisson(np.maximum(intensity_expected, 0.0)).astype(float)
-    else:
-        intensity_measured = intensity_expected.copy()
-
-    intensity_ratio = np.clip(intensity_measured / float(intensity_0), 1e-8, 1.0)
-    projection_measured = -np.log(intensity_ratio)
-
-    # Pemetaan kembali data pada grid detektor penuh untuk algoritma iradon.
-    projection_for_reconstruction = np.empty_like(projection_integrals_all, dtype=float)
-    order = np.argsort(detector_coordinates)
-    sorted_coordinates = detector_coordinates[order]
-    for j in range(len(beam_angles)):
-        projection_for_reconstruction[:, j] = np.interp(
-            detector_grid,
-            sorted_coordinates,
-            projection_measured[order, j] / dx,
-        )
-
-    if reconstruction_method.upper() == "FBP":
-        reconstruction = iradon(
-            projection_for_reconstruction,
-            theta=theta_radon,
-            output_size=n,
-            filter_name="ramp",
-            circle=False,
-            preserve_range=True,
-        )
-    elif reconstruction_method.upper() == "SART":
-        sart_size = projection_for_reconstruction.shape[0]
-        reconstruction_sart = np.zeros((sart_size, sart_size), dtype=float)
-        for _ in range(int(sart_iterations)):
-            reconstruction_sart = iradon_sart(
-                projection_for_reconstruction,
-                theta=theta_radon,
-                image=reconstruction_sart,
-                relaxation=0.15,
-            )
-        crop_start = (sart_size - n) // 2
-        reconstruction = reconstruction_sart[crop_start:crop_start+n, crop_start:crop_start+n]
-    else:
-        raise ValueError("Metode rekonstruksi harus FBP atau SART.")
-
-    rmse = float(np.sqrt(np.mean((object_mu - reconstruction) ** 2)))
-    return {
-        "object_mu": object_mu,
-        "beam_angles": beam_angles,
-        "theta_radon": theta_radon,
-        "translation_positions": translation_positions,
-        "projection_offsets": projection_offsets,
-        "detector_coordinates": detector_coordinates,
-        "intensity_expected": intensity_expected,
-        "intensity_measured": intensity_measured,
-        "projection_measured": projection_measured,
-        "reconstruction": reconstruction,
-        "rmse": rmse,
-        "dx": dx,
-    }
-
-def load_uploaded_object(uploaded_file, n, mu_scale=1.2, invert=False):
-    """Membaca citra yang diunggah melalui Streamlit menjadi peta atenuasi."""
-    if uploaded_file is None:
-        raise ValueError("Pilih file citra terlebih dahulu.")
-    image = Image.open(uploaded_file).convert("L")
-    array = np.flipud(np.asarray(image, dtype=float)) / 255.0
-    if invert:
-        array = 1.0 - array
-    array = resize(array, (n, n), order=1, anti_aliasing=True, preserve_range=True)
-    return np.clip(array, 0.0, 1.0) * float(mu_scale)
+# ======================================================================
+# 1. Perpustakaan bentuk objek (koordinat lokal u,v dalam [-1,1])
+# ======================================================================
+SHAPES = {}
 
 
-def render_results(result, selected_angle_fraction=0.0, selected_translation_fraction=0.5,
-                   method="FBP", add_noise=False):
-    """Menampilkan hasil simulasi di Streamlit."""
-    obj = result["object_mu"]
-    angles = result["beam_angles"]
-    positions = result["translation_positions"]
-    intensity_expected = result["intensity_expected"]
-    intensity_measured = result["intensity_measured"]
-    proj = result["projection_measured"]
-    recon = result["reconstruction"]
+def register(name):
+    def deco(fn):
+        SHAPES[name] = fn
+        return fn
+    return deco
 
-    j = int(round(float(selected_angle_fraction) * (len(angles) - 1)))
-    i = int(round(float(selected_translation_fraction) * (len(positions) - 1)))
-    beta = float(angles[j])
-    theta = float(result["theta_radon"][j])
-    offset_s = float(result["projection_offsets"][i])
-    x0 = offset_s * math.cos(math.radians(theta))
-    y0 = offset_s * math.sin(math.radians(theta))
-    ray_dx = -math.sin(math.radians(theta))
-    ray_dy = math.cos(math.radians(theta))
 
-    c1, c2, c3 = st.columns(3)
-    c1.metric("Resolusi objek", f"{obj.shape[0]} × {obj.shape[1]}")
-    c2.metric("Jumlah sudut", str(len(angles)))
-    c3.metric("RMSE", f"{result['rmse']:.6f}")
-    st.write(
-        f"**Metode:** {method} · **Posisi translasi:** {positions[i]:.3f} · "
-        f"**Sudut terpilih:** β = {beta:.2f}° · **Proyeksi:** {proj[i, j]:.5f} · "
-        f"**Intensitas detektor:** {intensity_measured[i, j]:.1f}"
-    )
+def _ellipse(u, v, A, a, b, x0, y0, phi_deg=0.0):
+    p = np.deg2rad(phi_deg)
+    dx, dy = u - x0, v - y0
+    c, s = np.cos(p), np.sin(p)
+    return A * (((dx * c + dy * s) / a) ** 2 + ((-dx * s + dy * c) / b) ** 2 <= 1)
 
-    fig, ax = plt.subplots(2, 3, figsize=(16, 9))
-    ax[0, 0].imshow(obj, cmap="gray", origin="lower", extent=(-1, 1, -1, 1), interpolation="nearest")
-    t = np.linspace(-2.2, 2.2, 300)
-    ax[0, 0].plot(x0 + t * ray_dx, y0 + t * ray_dy, linewidth=1.8, label="Lintasan sinar")
-    ax[0, 0].annotate("", xy=(x0 + 0.35*ray_dx, y0 + 0.35*ray_dy),
-                      xytext=(x0 - 0.35*ray_dx, y0 - 0.35*ray_dy),
-                      arrowprops={"arrowstyle": "->", "linewidth": 2})
-    ax[0, 0].set_title(f"Objek & lintasan sinar (β={beta:.1f}°)")
-    ax[0, 0].set_xlabel("x"); ax[0, 0].set_ylabel("y")
-    ax[0, 0].set_xlim(-1.05, 1.05); ax[0, 0].set_ylim(-1.05, 1.05)
-    ax[0, 0].legend(loc="upper right")
 
-    idx = np.arange(len(positions))
-    ax[0, 1].plot(idx, intensity_expected[:, j], label="Intensitas ideal", linewidth=2)
-    if add_noise:
-        ax[0, 1].scatter(idx, intensity_measured[:, j], s=14, label="Intensitas terukur (Poisson)")
-    else:
-        ax[0, 1].plot(idx, intensity_measured[:, j], "--", label="Intensitas terukur")
-    ax[0, 1].axvline(i, linestyle=":", linewidth=1.4, label="Posisi terpilih")
-    ax[0, 1].set_title("Intensitas detektor")
-    ax[0, 1].set_xlabel("Indeks posisi translasi"); ax[0, 1].set_ylabel("Hitungan relatif")
-    ax[0, 1].legend(); ax[0, 1].grid(alpha=0.25)
+@register("square")
+def _square(u, v):
+    return ((np.abs(u) <= 1) & (np.abs(v) <= 1)).astype(float)
 
-    im = ax[0, 2].imshow(proj, cmap="magma", aspect="auto", origin="lower")
-    ax[0, 2].set_title("Sinogram: -ln(I/I₀)")
-    ax[0, 2].set_xlabel("Indeks sudut rotasi"); ax[0, 2].set_ylabel("Indeks translasi")
-    fig.colorbar(im, ax=ax[0, 2], fraction=0.046)
 
-    im = ax[1, 0].imshow(intensity_measured, cmap="viridis", aspect="auto", origin="lower")
-    ax[1, 0].set_title("Intensitas diterima detektor")
-    ax[1, 0].set_xlabel("Indeks sudut rotasi"); ax[1, 0].set_ylabel("Indeks translasi")
-    fig.colorbar(im, ax=ax[1, 0], fraction=0.046)
+@register("rectangle")
+def _rectangle(u, v):
+    return ((np.abs(u) <= 1) & (np.abs(v) <= 0.45)).astype(float)
 
-    im = ax[1, 1].imshow(obj, cmap="gray", origin="lower", extent=(-1, 1, -1, 1))
-    ax[1, 1].set_title("Objek awal: μ(x,y)")
-    ax[1, 1].set_xlabel("x"); ax[1, 1].set_ylabel("y")
-    fig.colorbar(im, ax=ax[1, 1], fraction=0.046)
 
-    im = ax[1, 2].imshow(recon, cmap="gray", origin="lower", extent=(-1, 1, -1, 1))
-    ax[1, 2].set_title(f"Rekonstruksi {method} (RMSE={result['rmse']:.5f})")
-    ax[1, 2].set_xlabel("x"); ax[1, 2].set_ylabel("y")
-    fig.colorbar(im, ax=ax[1, 2], fraction=0.046)
-    fig.tight_layout()
-    st.pyplot(fig, use_container_width=True)
+@register("circle")
+def _circle(u, v):
+    return (u ** 2 + v ** 2 <= 1).astype(float)
+
+
+@register("ellipse")
+def _ellipse_shape(u, v):
+    return _ellipse(u, v, 1.0, 1.0, 0.5, 0, 0)
+
+
+@register("ring")
+def _ring(u, v):
+    r2 = u ** 2 + v ** 2
+    return ((r2 <= 1) & (r2 >= 0.6 ** 2)).astype(float)
+
+
+@register("triangle")
+def _triangle(u, v):
+    return ((v >= -1) & (np.abs(u) <= (1 - v) / 2)).astype(float)
+
+
+@register("cross")
+def _cross(u, v):
+    return (((np.abs(u) <= 1) & (np.abs(v) <= 0.3)) |
+            ((np.abs(u) <= 0.3) & (np.abs(v) <= 1))).astype(float)
+
+
+@register("star")
+def _star(u, v):
+    r, t = np.hypot(u, v), np.arctan2(v, u)
+    return (r <= 0.55 + 0.45 * np.cos(5 * t)).astype(float)
+
+
+@register("square_with_disk")
+def _square_with_disk(u, v):
+    f = ((np.abs(u) <= 1) & (np.abs(v) <= 1)).astype(float)
+    f[(u - 0.32) ** 2 + (v - 0.65) ** 2 <= 0.32 ** 2] = 2.0
+    return f
+
+
+@register("shepp_logan")
+def _shepp_logan(u, v):
+    E = [(1.0, .69, .92, 0, 0, 0),
+         (-0.8, .6624, .874, 0, -.0184, 0),
+         (-0.2, .11, .31, .22, 0, -18),
+         (-0.2, .16, .41, -.22, 0, 18),
+         (0.1, .21, .25, 0, .35, 0),
+         (0.1, .046, .046, 0, .1, 0),
+         (0.1, .046, .046, 0, -.1, 0),
+         (0.1, .046, .023, -.08, -.605, 0),
+         (0.1, .023, .023, 0, -.606, 0),
+         (0.1, .023, .046, .06, -.605, 0)]
+    f = np.zeros_like(u)
+    for e in E:
+        f += _ellipse(u, v, *e)
+    return f
+
+
+@register("bars")
+def _bars(u, v):
+    widths, gap = [0.20, 0.15, 0.10, 0.06, 0.04], 0.15
+    total = sum(widths) + gap * (len(widths) - 1)
+    pos, f = -total / 2, np.zeros_like(u)
+    for w in widths:
+        f += ((u >= pos) & (u <= pos + w) & (np.abs(v) <= 0.8))
+        pos += w + gap
+    return f
+
+
+@register("blobs")
+def _blobs(u, v):
+    B = [(1.0, -0.4, 0.3, 0.18), (0.8, 0.5, 0.4, 0.12),
+         (0.9, 0.1, -0.5, 0.22), (0.6, -0.6, -0.4, 0.10)]
+    f = np.zeros_like(u)
+    for A, x0, y0, s in B:
+        f += A * np.exp(-((u - x0) ** 2 + (v - y0) ** 2) / (2 * s ** 2))
+    return f
+
+
+@register("multi_disk")
+def _multi_disk(u, v):
+    D = [(1.0, -0.5, 0.5, 0.35), (2.0, 0.5, 0.5, 0.25),
+         (1.5, 0.0, -0.1, 0.20), (3.0, -0.4, -0.6, 0.15), (0.5, 0.55, -0.55, 0.30)]
+    f = np.zeros_like(u)
+    for A, x0, y0, r in D:
+        f[(u - x0) ** 2 + (v - y0) ** 2 <= r ** 2] = A
+    return f
+
+
+def _custom(u, v, img):
+    img = np.asarray(img, dtype=float)
+    img = img / (img.max() if img.max() > 0 else 1)
+    h, w = img.shape
+    cols = (u + 1) / 2 * (w - 1)
+    rows = (1 - (v + 1) / 2) * (h - 1)
+    out = map_coordinates(img, [rows, cols], order=1, mode="constant", cval=0.0)
+    out[(np.abs(u) > 1) | (np.abs(v) > 1)] = 0
+    return out
+
+
+# ======================================================================
+# 2. Pembangkit objek, proyeksi, dan rekonstruksi
+# ======================================================================
+def make_object(name, n, size_mm, fov_mm, aspect, rot_deg, trans_mm, custom_img=None):
+    ax = np.linspace(-1, 1, n)
+    xv, yv = np.meshgrid(ax, ax)
+    half = fov_mm / 2.0
+    sx = size_mm / fov_mm
+    sy = sx * aspect
+    tx, ty = trans_mm[0] / half, trans_mm[1] / half
+    phi = np.deg2rad(rot_deg)
+    xs, ys = xv - tx, yv - ty
+    u = (np.cos(phi) * xs + np.sin(phi) * ys) / sx
+    v = (-np.sin(phi) * xs + np.cos(phi) * ys) / sy
+    f = _custom(u, v, custom_img) if name == "custom" else SHAPES[name](u, v)
+    r_max = float(np.hypot(xv[f > 0], yv[f > 0]).max()) if np.any(f > 0) else 0.0
+    return f, xv, yv, r_max
+
+
+def forward_project(img, thetas_deg, dr):
+    rots = [rotate(img, th, order=1) for th in thetas_deg]
+    return np.array([rt.sum(axis=0) * dr for rt in rots]).T
+
+
+def back_project(sino, rs, thetas, xv, yv, dtheta_eff):
+    f = np.zeros_like(xv)
+    for i, t in enumerate(thetas):
+        r = xv * np.cos(t) + yv * np.sin(t)
+        f += np.interp(r, rs, sino[:, i], left=0.0, right=0.0)
+    return f * dtheta_eff
+
+
+def ramp_filter(sino, dr, filter_name="ramp"):
+    n = sino.shape[0]
+    n_pad = int(2 ** np.ceil(np.log2(2 * n)))
+    P = fft(sino, n=n_pad, axis=0)
+    nu = fftfreq(n_pad, d=dr)
+    H = np.abs(nu)
+    nu_max = np.abs(nu).max()
+    w = {"ramp": np.ones_like(nu),
+         "shepp-logan": np.sinc(nu / (2 * nu_max)),
+         "cosine": np.cos(np.pi * nu / (2 * nu_max)),
+         "hamming": 0.54 + 0.46 * np.cos(np.pi * nu / nu_max),
+         "hann": 0.5 * (1 + np.cos(np.pi * nu / nu_max))}[filter_name]
+    out = np.real(ifft(P * (H * w)[:, None], axis=0))
+    return out[:n, :]
+
+
+@st.cache_data(show_spinner="Menghitung sinogram dan rekonstruksi...")
+def run_pipeline(name, n, size_mm, fov_mm, aspect, rot_deg, trans_mm,
+                 start, end, step, filter_name, custom_img, with_skimage):
+    image, xv, yv, r_max = make_object(name, n, size_mm, fov_mm, aspect,
+                                       rot_deg, trans_mm, custom_img)
+    thetas_deg = np.arange(start, end, step, dtype=float)
+    thetas = np.deg2rad(thetas_deg)
+    rs = xv[0, :]
+    dr = rs[1] - rs[0]
+    span = end - start
+    dtheta_eff = np.deg2rad(step) * (180.0 / span if span > 180 else 1.0)
+
+    p = forward_project(image, thetas_deg, dr)
+    f_bp = back_project(p, rs, thetas, xv, yv, dtheta_eff)
+    f_fbp = back_project(ramp_filter(p, dr, filter_name), rs, thetas, xv, yv, dtheta_eff)
+
+    recon_sk = None
+    if with_skimage:
+        sino_sk = radon(image, theta=thetas_deg, circle=False)
+        recon_sk = iradon(sino_sk, theta=thetas_deg, filter_name=filter_name,
+                          circle=False, output_size=n)
+    return dict(image=image, xv=xv, yv=yv, r_max=r_max, thetas_deg=thetas_deg,
+                rs=rs, p=p, f_bp=f_bp, f_fbp=f_fbp, recon_sk=recon_sk)
+
+
+# ======================================================================
+# 3. Antarmuka
+# ======================================================================
+st.title("Simulasi Rekonstruksi CT: Back Projection & Filtered Back Projection")
+st.caption("Objek → sinogram → back projection → filtered back projection. "
+           "Atur objek, ukuran, sudut, dan translasi di sidebar.")
+
+with st.sidebar:
+    st.header("Objek")
+    names = list(SHAPES.keys()) + ["custom"]
+    obj = st.selectbox("Jenis objek", names, index=names.index("shepp_logan"))
+
+    custom_img = None
+    if obj == "custom":
+        up = st.file_uploader("Unggah gambar (PNG/JPG)", type=["png", "jpg", "jpeg"])
+        if up is None:
+            st.info("Unggah gambar untuk memakai objek custom.")
+            st.stop()
+        from PIL import Image
+        custom_img = np.array(Image.open(up).convert("L"), dtype=float)
+
+    st.header("Ukuran")
+    fov_mm = st.slider("Ukuran FOV scanner (mm)", 50, 500, 200, 10)
+    size_mm = st.slider("Ukuran objek (mm)", 10, 500, 120, 5)
+    aspect = st.slider("Rasio tinggi/lebar objek", 0.2, 2.0, 1.0, 0.05)
+
+    st.header("Rotasi & translasi objek")
+    rot_deg = st.slider("Rotasi objek (derajat)", -180, 180, 0, 1)
+    half = int(fov_mm // 2)
+    tx = st.slider("Translasi x (mm)", -half, half, 0, 1)
+    ty = st.slider("Translasi y (mm)", -half, half, 0, 1)
+
+    st.header("Scanner")
+    start = st.number_input("Sudut awal (derajat)", value=0, step=1)
+    end = st.number_input("Sudut akhir (derajat, tidak termasuk)", value=180, step=5)
+    step = st.number_input("Langkah sudut (derajat)", value=5.0, min_value=0.5, step=0.5)
+    filter_name = st.selectbox("Filter FBP",
+                               ["ramp", "shepp-logan", "cosine", "hamming", "hann"])
+
+    st.header("Lainnya")
+    n_pix = st.select_slider("Resolusi grid (piksel)", [128, 192, 256, 320, 384], value=256)
+    with_sk = st.checkbox("Bandingkan dengan scikit-image", value=True)
+
+if end <= start:
+    st.error("Sudut akhir harus lebih besar dari sudut awal.")
+    st.stop()
+if size_mm > fov_mm * 1.5:
+    st.warning("Ukuran objek jauh lebih besar dari FOV; sebagian besar objek akan di luar bidang pandang.")
+
+res = run_pipeline(obj, n_pix, size_mm, fov_mm, aspect, rot_deg, (tx, ty),
+                   float(start), float(end), float(step), filter_name,
+                   custom_img, with_sk)
+
+image, f_bp, f_fbp = res["image"], res["f_bp"], res["f_fbp"]
+thetas_deg, rs, p = res["thetas_deg"], res["rs"], res["p"]
+ext = [-fov_mm / 2, fov_mm / 2, -fov_mm / 2, fov_mm / 2]
+span = end - start
+
+# ----- status -----
+c1, c2, c3, c4 = st.columns(4)
+c1.metric("Jumlah sudut", len(thetas_deg))
+c2.metric("Rentang sudut", f"{span:.0f}°")
+c3.metric("Jari-jari terjauh objek", f"{res['r_max'] * fov_mm / 2:.0f} mm")
+c4.metric("RMSE FBP", f"{np.sqrt(np.mean((f_fbp - image) ** 2)):.4f}")
+
+if res["r_max"] == 0:
+    st.warning("Objek tidak terlihat di dalam FOV (terlalu kecil atau di luar FOV).")
+elif res["r_max"] > 1.0:
+    st.warning("Sebagian objek berada di luar lingkaran scan; rekonstruksi akan terpotong. "
+           "Perkecil ukuran objek atau kurangi translasi.")
+if span < 180:
+    st.info("Rentang < 180° → limited-angle: rekonstruksi akan punya artefak.")
+elif span > 180:
+    st.info("Rentang > 180° → data redundan; bobot dikoreksi otomatis.")
+if len(thetas_deg) < 20:
+    st.info("Jumlah sudut sedikit → akan muncul artefak streak.")
+
+th_circle = np.linspace(0, 2 * np.pi, 400)
+
+tab1, tab2, tab3, tab4 = st.tabs(["Objek", "Sinogram", "Rekonstruksi", "Bandingkan skimage"])
+
+# ----- tab objek -----
+with tab1:
+    ref, *_ = make_object(obj, n_pix, size_mm, fov_mm, aspect, 0.0, (0.0, 0.0), custom_img)
+    fig, ax = plt.subplots(1, 2, figsize=(11, 5))
+    for a, im, ttl in zip(ax, [image, ref],
+                          [f"Objek (rot={rot_deg}°, translasi=({tx},{ty}) mm)",
+                           "Pembanding: tanpa rotasi/translasi"]):
+        h = a.imshow(im, origin="lower", extent=ext, cmap="viridis")
+        a.plot(fov_mm / 2 * np.cos(th_circle), fov_mm / 2 * np.sin(th_circle), "w--", lw=1)
+        a.axhline(0, color="w", lw=0.4)
+        a.axvline(0, color="w", lw=0.4)
+        a.set_xlabel("x (mm)")
+        a.set_ylabel("y (mm)")
+        a.set_title(ttl, fontsize=10)
+        plt.colorbar(h, ax=a, fraction=0.046)
+    plt.tight_layout()
+    st.pyplot(fig)
     plt.close(fig)
 
-    sino_csv = StringIO()
-    np.savetxt(sino_csv, proj, delimiter=",")
-    recon_csv = StringIO()
-    np.savetxt(recon_csv, recon, delimiter=",")
-    d1, d2 = st.columns(2)
-    d1.download_button("Unduh sinogram CSV", data=sino_csv.getvalue(),
-                       file_name="sinogram_proyeksi.csv", mime="text/csv")
-    d2.download_button("Unduh citra rekonstruksi CSV", data=recon_csv.getvalue(),
-                       file_name="citra_rekonstruksi.csv", mime="text/csv")
+    with st.expander("Galeri semua objek bawaan"):
+        gal = list(SHAPES.keys())
+        cols = 5
+        rows_ = int(np.ceil(len(gal) / cols))
+        fig, axes = plt.subplots(rows_, cols, figsize=(3 * cols, 3 * rows_))
+        for a in np.atleast_1d(axes).ravel():
+            a.axis("off")
+        for a, nm in zip(np.atleast_1d(axes).ravel(), gal):
+            f_, *_ = make_object(nm, 160, 140, 200, 1.0, 0.0, (0.0, 0.0))
+            a.imshow(f_, origin="lower", extent=[-1, 1, -1, 1], cmap="gray")
+            a.set_title(nm)
+        plt.tight_layout()
+        st.pyplot(fig)
+        plt.close(fig)
 
+# ----- tab sinogram -----
+with tab2:
+    idx = st.slider("Pilih sudut scan untuk profil", 0, len(thetas_deg) - 1,
+                    len(thetas_deg) // 2, format="indeks %d")
+    fig, ax = plt.subplots(1, 2, figsize=(12, 4.2))
+    ax[0].plot(rs * fov_mm / 2, p[:, idx])
+    ax[0].set_xlabel("r (mm)")
+    ax[0].set_ylabel(r"$\ln(I_0/I)$")
+    ax[0].set_title(fr"Satu scan pada $\theta$ = {thetas_deg[idx]:.1f}°")
+    h = ax[1].pcolormesh(thetas_deg, rs * fov_mm / 2, p, shading="auto")
+    ax[1].axvline(thetas_deg[idx], color="w", lw=0.8, ls="--")
+    ax[1].set_xlabel(r"$\theta$ (derajat)")
+    ax[1].set_ylabel("r (mm)")
+    ax[1].set_title("Sinogram")
+    plt.colorbar(h, ax=ax[1])
+    plt.tight_layout()
+    st.pyplot(fig)
+    plt.close(fig)
 
-# --------------------------
-# Kontrol pengguna di Streamlit
-# --------------------------
-st.sidebar.header("Pengaturan simulator")
-source_mode = st.sidebar.selectbox("Sumber objek", ["Bentuk geometris", "Unggah citra grayscale"])
-n = st.sidebar.selectbox("Resolusi N", [64, 96, 128, 160, 192, 256], index=2)
-background_mu = st.sidebar.slider("Atenuasi latar μ", 0.0, 1.0, 0.0, 0.05)
-upload_scale = 1.2
-invert_image = False
-uploaded_file = None
-shapes = []
+# ----- tab rekonstruksi -----
+with tab3:
+    fig, ax = plt.subplots(1, 3, figsize=(16, 5))
+    for a, im, ttl in zip(ax, [image, f_bp, f_fbp],
+                          ["Objek asli", "Back projection biasa",
+                           f"Filtered back projection ({filter_name})"]):
+        h = a.imshow(im, origin="lower", extent=ext, cmap="viridis")
+        a.set_title(ttl)
+        a.set_xlabel("x (mm)")
+        a.set_ylabel("y (mm)")
+        plt.colorbar(h, ax=a, fraction=0.046)
+    plt.tight_layout()
+    st.pyplot(fig)
+    plt.close(fig)
 
-if source_mode == "Bentuk geometris":
-    st.sidebar.caption("Aktifkan dan atur hingga empat bentuk; bentuk berikutnya menimpa bentuk sebelumnya pada area tumpang tindih.")
-    shape_defaults = [
-        (True, "Lingkaran 1", "Lingkaran", 0.0, 0.0, 1.1, 1.1, 0.55),
-        (True, "Elips 2", "Elips", 0.18, 0.05, 0.42, 0.26, 1.15),
-        (False, "Persegi 3", "Persegi panjang", -0.4, -0.35, 0.3, 0.5, 0.8),
-        (False, "Lingkaran 4", "Lingkaran", 0.45, 0.4, 0.25, 0.25, 1.5),
-    ]
-    for ix, defaults in enumerate(shape_defaults, start=1):
-        active0, name0, kind0, cx0, cy0, width0, height0, mu0 = defaults
-        with st.sidebar.expander(f"Bentuk {ix}", expanded=(ix <= 2)):
-            active = st.checkbox("Aktifkan bentuk", value=active0, key=f"active_{ix}")
-            name = st.text_input("Nama", value=name0, key=f"name_{ix}")
-            kind = st.selectbox("Jenis bentuk", ["Lingkaran", "Elips", "Persegi panjang"],
-                                index=["Lingkaran", "Elips", "Persegi panjang"].index(kind0), key=f"kind_{ix}")
-            cx = st.slider("Pusat x", -1.0, 1.0, float(cx0), 0.05, key=f"cx_{ix}")
-            cy = st.slider("Pusat y", -1.0, 1.0, float(cy0), 0.05, key=f"cy_{ix}")
-            width = st.slider("Lebar/diameter", 0.05, 2.0, float(width0), 0.05, key=f"width_{ix}")
-            height = st.slider("Tinggi", 0.05, 2.0, float(height0), 0.05, key=f"height_{ix}")
-            mu = st.slider("Koefisien atenuasi μ", 0.0, 3.0, float(mu0), 0.05, key=f"mu_{ix}")
-            if active:
-                shapes.append({"name": name.strip() or "Bentuk", "kind": kind,
-                               "cx": float(cx), "cy": float(cy), "width": float(width),
-                               "height": float(width if kind == "Lingkaran" else height), "mu": float(mu)})
-else:
-    uploaded_file = st.sidebar.file_uploader("Pilih citra", type=["png", "jpg", "jpeg", "bmp", "tif", "tiff"])
-    upload_scale = st.sidebar.slider("Skala atenuasi citra", 0.1, 3.0, 1.2, 0.1)
-    invert_image = st.sidebar.checkbox("Balik grayscale (gelap = atenuasi tinggi)", value=False)
+    row = st.slider("Posisi profil horizontal y (mm)", -fov_mm // 2, fov_mm // 2,
+                    int(ty), 1)
+    mid = int(np.clip(round((row / (fov_mm / 2) + 1) / 2 * (n_pix - 1)), 0, n_pix - 1))
+    fig, ax = plt.subplots(figsize=(9, 3.5))
+    ax.plot(rs * fov_mm / 2, image[mid], "k", label="objek asli")
+    ax.plot(rs * fov_mm / 2, f_fbp[mid], label="FBP")
+    ax.plot(rs * fov_mm / 2, f_bp[mid], label="Back projection", alpha=0.6)
+    ax.set_xlabel("x (mm)")
+    ax.legend()
+    ax.set_title(f"Profil horizontal di y = {row} mm")
+    plt.tight_layout()
+    st.pyplot(fig)
+    plt.close(fig)
 
-with st.sidebar.expander("Translasi dan rotasi", expanded=True):
-    beam_angle = st.slider("Arah sinar awal β₀ (°)", 0, 179, 0, 1)
-    translation_angle = st.slider("Sudut translasi relatif terhadap sinar (°)", 45, 135, 90, 1)
-    rotation_start = st.slider("Rotasi awal (°)", 0, 359, 0, 1)
-    rotation_end = st.slider("Rotasi akhir (°)", 1, 360, 180, 1)
-    rotation_step = st.slider("Langkah rotasi (°)", 1, 15, 2, 1)
-    translation_count = st.slider("Jumlah posisi translasi", 16, 400, 128, 1)
+    d1, d2, d3 = st.columns(3)
+    buf = io.BytesIO()
+    np.save(buf, f_fbp)
+    d1.download_button("Unduh rekonstruksi FBP (.npy)", buf.getvalue(), "rekonstruksi_fbp.npy")
+    buf = io.BytesIO()
+    np.savetxt(buf, p, delimiter=",")
+    d2.download_button("Unduh sinogram (.csv)", buf.getvalue(), "sinogram.csv")
+    buf = io.BytesIO()
+    plt.imsave(buf, f_fbp, origin="lower", cmap="viridis", format="png")
+    d3.download_button("Unduh gambar FBP (.png)", buf.getvalue(), "rekonstruksi_fbp.png")
 
-with st.sidebar.expander("Sumber dan detektor", expanded=True):
-    intensity_0 = st.slider("Intensitas awal I₀", 1000, 100000, 20000, 1000)
-    add_noise = st.checkbox("Aktifkan derau hitungan foton (Poisson)", value=False)
-    noise_seed = st.number_input("Seed derau", min_value=0, max_value=1000000, value=42, step=1)
-
-with st.sidebar.expander("Rekonstruksi", expanded=True):
-    method = st.selectbox("Metode rekonstruksi", ["FBP", "SART"], format_func=lambda x: "Filtered Back Projection (FBP)" if x == "FBP" else "SART iteratif")
-    sart_iterations = st.slider("Iterasi SART", 1, 10, 3, 1)
-
-run = st.sidebar.button("Jalankan simulasi", type="primary", use_container_width=True)
-
-if run:
-    try:
-        if source_mode == "Bentuk geometris":
-            object_mu = make_object(int(n), shapes, background_mu)
-            object_label = f"Objek geometri buatan pengguna ({len(shapes)} bentuk aktif)"
-        else:
-            object_mu = load_uploaded_object(uploaded_file, int(n), upload_scale, invert_image)
-            object_label = "Citra grayscale yang diunggah"
-
-        if intensity_0 <= 0:
-            raise ValueError("Intensitas awal I₀ harus lebih besar dari nol.")
-        result = simulate_tomography(
-            object_mu=object_mu,
-            beam_angle_initial=beam_angle,
-            translation_relative_angle=translation_angle,
-            rotation_start=rotation_start,
-            rotation_end=rotation_end,
-            rotation_step=rotation_step,
-            n_translations=translation_count,
-            intensity_0=intensity_0,
-            add_noise=add_noise,
-            noise_seed=int(noise_seed),
-            reconstruction_method=method,
-            sart_iterations=sart_iterations,
-        )
-        st.session_state["tomo_result"] = result
-        st.session_state["tomo_meta"] = {
-            "object_label": object_label,
-            "beam_angle": beam_angle,
-            "translation_angle": translation_angle,
-            "intensity_0": intensity_0,
-            "add_noise": add_noise,
-            "method": method,
-        }
-    except Exception as exc:
-        st.error(f"Simulasi belum dapat dijalankan: {exc}")
-        st.info("Periksa file citra, rentang rotasi, dan parameter yang dipilih.")
-
-if "tomo_result" not in st.session_state:
-    st.info("Atur parameter pada panel kiri, lalu tekan **Jalankan simulasi**.")
-    st.markdown("**Petunjuk:** objek dapat dibentuk dari hingga empat geometri atau dari citra grayscale. Hasil mencakup lintasan sinar, intensitas detektor, sinogram, rekonstruksi, RMSE, dan unduhan CSV.")
-else:
-    result = st.session_state["tomo_result"]
-    meta = st.session_state["tomo_meta"]
-    st.success(f"Simulasi selesai: {meta['object_label']}")
-    st.write(f"Arah sinar awal: **{meta['beam_angle']}°** · Sudut translasi relatif: **{meta['translation_angle']}°** · Intensitas awal: **{meta['intensity_0']:,}**")
-    if meta["translation_angle"] != 90:
-        st.warning("Sudut translasi bukan 90°. Rentang offset terukur menyempit dan artefak rekonstruksi dapat bertambah.")
-    c1, c2 = st.columns(2)
-    with c1:
-        angle_fraction = st.slider("Sudut terpilih (fraksi)", 0.0, 1.0, 0.0, 0.05)
-    with c2:
-        translation_fraction = st.slider("Translasi terpilih (fraksi)", 0.0, 1.0, 0.5, 0.05)
-    render_results(result, angle_fraction, translation_fraction,
-                   method=meta["method"], add_noise=meta["add_noise"])
-
-with st.expander("Asumsi dan batasan model"):
-    st.markdown("""
-    - Objek dianggap dua dimensi dan berkas diasumsikan paralel.
-    - Intensitas transmisi dihitung dengan model Beer–Lambert: `I = I₀ exp(-∫ μ dl)`.
-    - Derau Poisson merupakan model sederhana untuk variasi hitungan foton.
-    - Model belum memasukkan hamburan, berkas polikromatik, kalibrasi perangkat, atau geometri CT medis nyata.
-    - Simulator ini untuk pembelajaran komputasi tomografi, bukan untuk diagnosis medis.
-    """)
+# ----- tab skimage -----
+with tab4:
+    if res["recon_sk"] is None:
+        st.info("Aktifkan 'Bandingkan dengan scikit-image' di sidebar.")
+    else:
+        recon_sk = res["recon_sk"]
+        fig, ax = plt.subplots(1, 3, figsize=(16, 5))
+        h = ax[0].imshow(f_fbp, origin="lower", extent=ext, cmap="viridis")
+        ax[0].set_title("FBP buatan sendiri")
+        plt.colorbar(h, ax=ax[0], fraction=0.046)
+        h = ax[1].imshow(recon_sk, origin="lower", extent=ext, cmap="viridis")
+        ax[1].set_title("FBP scikit-image (iradon)")
+        plt.colorbar(h, ax=ax[1], fraction=0.046)
+        h = ax[2].imshow(f_fbp - recon_sk, origin="lower", extent=ext, cmap="coolwarm")
+        ax[2].set_title("Selisih")
+        plt.colorbar(h, ax=ax[2], fraction=0.046)
+        for a in ax:
+            a.set_xlabel("x (mm)")
+            a.set_ylabel("y (mm)")
+        plt.tight_layout()
+        st.pyplot(fig)
+        plt.close(fig)
+        st.write(f"RMSE terhadap objek asli — buatan sendiri: "
+                 f"**{np.sqrt(np.mean((f_fbp - image) ** 2)):.4f}**, "
+                 f"scikit-image: **{np.sqrt(np.mean((recon_sk - image) ** 2)):.4f}**")
