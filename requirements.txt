@@ -1,5 +1,6 @@
-streamlit
+streamlit>=1.30
 numpy
+scipy
 matplotlib
 scikit-image
 pillow
